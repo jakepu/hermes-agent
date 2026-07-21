@@ -34,6 +34,10 @@ from agent.turn_context import substitute_api_content
 from agent.gemini_native_adapter import is_native_gemini_base_url
 from agent.model_metadata import is_local_endpoint
 from agent.message_content import flatten_message_text
+from agent.provider_response import (
+    is_provider_error_shim,
+    is_provider_error_shim_prefix,
+)
 from agent.message_sanitization import (
     _sanitize_surrogates,
     _repair_tool_call_arguments,
@@ -2088,8 +2092,12 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                 final_response = (_summary_result.content or "").strip()
             else:
                 summary_response = agent._ensure_primary_openai_client(reason="iteration_limit_summary").chat.completions.create(**summary_kwargs)
-                _summary_result = agent._get_transport().normalize_response(summary_response)
-                final_response = (_summary_result.content or "").strip()
+                _tsum = agent._get_transport()
+                if _tsum.validate_response(summary_response):
+                    _summary_result = _tsum.normalize_response(summary_response)
+                    final_response = (_summary_result.content or "").strip()
+                else:
+                    final_response = ""
 
         if final_response:
             if "<think>" in final_response:
@@ -2131,8 +2139,12 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     summary_kwargs["extra_body"] = summary_extra_body
 
                 summary_response = agent._ensure_primary_openai_client(reason="iteration_limit_summary_retry").chat.completions.create(**summary_kwargs)
-                _retry_result = agent._get_transport().normalize_response(summary_response)
-                final_response = (_retry_result.content or "").strip()
+                _tretry = agent._get_transport()
+                if _tretry.validate_response(summary_response):
+                    _retry_result = _tretry.normalize_response(summary_response)
+                    final_response = (_retry_result.content or "").strip()
+                else:
+                    final_response = ""
 
             if final_response:
                 if "<think>" in final_response:
@@ -2708,6 +2720,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 agent.model or "unknown",
             )
             agent._disable_streaming = True
+            if is_provider_error_shim(stream):
+                return stream
             # An empty/None ``choices`` carries no message to surface; return the
             # completed object as-is so the outer loop's normal invalid-response
             # validation (conversation_loop.py) handles it via the retry path,
@@ -2743,6 +2757,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         agent._check_openrouter_cache_status(getattr(stream, "response", None))
 
         content_parts: list = []
+        provider_shim_buffer: list[str] = []
         tool_calls_acc: dict = {}
         tool_gen_notified: set = set()
         # Ollama-compatible endpoints reuse index 0 for every tool call
@@ -2820,9 +2835,18 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             if delta and delta.content:
                 content_parts.append(delta.content)
                 if not tool_calls_acc:
-                    _fire_first_delta()
-                    agent._fire_stream_delta(delta.content)
-                    deltas_were_sent["yes"] = True
+                    if provider_shim_buffer or is_provider_error_shim_prefix(delta.content):
+                        provider_shim_buffer.append(delta.content)
+                        buffered_text = "".join(provider_shim_buffer)
+                        if not is_provider_error_shim_prefix(buffered_text):
+                            _fire_first_delta()
+                            agent._fire_stream_delta(buffered_text)
+                            deltas_were_sent["yes"] = True
+                            provider_shim_buffer.clear()
+                    else:
+                        _fire_first_delta()
+                        agent._fire_stream_delta(delta.content)
+                        deltas_were_sent["yes"] = True
                 # Tool calls suppress regular content streaming (avoids
                 # displaying chatty "I'll use the tool..." text alongside
                 # tool calls).  But reasoning tags embedded in suppressed
@@ -2843,6 +2867,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
             # Accumulate tool call deltas — notify display on first name
             if delta and delta.tool_calls:
+                if provider_shim_buffer:
+                    buffered_text = "".join(provider_shim_buffer)
+                    _fire_first_delta()
+                    agent._fire_stream_delta(buffered_text)
+                    deltas_were_sent["yes"] = True
+                    provider_shim_buffer.clear()
                 for tc_delta in delta.tool_calls:
                     raw_idx = tc_delta.index if tc_delta.index is not None else 0
                     delta_id = tc_delta.id or ""
@@ -2964,6 +2994,30 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                         arguments=arguments,
                     ),
                 ))
+
+        if provider_shim_buffer:
+            buffered_message = SimpleNamespace(
+                content=full_content,
+                tool_calls=mock_tool_calls,
+            )
+            buffered_response = SimpleNamespace(
+                choices=[SimpleNamespace(message=buffered_message)],
+                usage=usage_obj,
+            )
+            _buffer_owner_is_current = (
+                finish_reason is not None
+                and not agent._interrupt_requested
+                and _stream_attempt_is_active(stream_attempt_id)
+                and stream_writer_is_current(agent, _writer_token)
+            )
+            if (
+                _buffer_owner_is_current
+                and not is_provider_error_shim(buffered_response)
+            ):
+                _fire_first_delta()
+                agent._fire_stream_delta("".join(provider_shim_buffer))
+                deltas_were_sent["yes"] = True
+            provider_shim_buffer.clear()
 
         # Zero-chunk guard: stream yielded nothing usable — a provider/upstream
         # error or malformed SSE, not a legitimate empty completion. Raise so the

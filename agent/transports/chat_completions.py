@@ -14,6 +14,7 @@ from typing import Any, Dict
 from agent.lmstudio_reasoning import resolve_lmstudio_effort
 from agent.moonshot_schema import is_moonshot_model, sanitize_moonshot_tools
 from agent.prompt_builder import DEVELOPER_ROLE_MODELS
+from agent.provider_response import is_provider_error_shim
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall, Usage
 
@@ -769,12 +770,15 @@ class ChatCompletionsTransport(ProviderTransport):
         )
 
     def validate_response(self, response: Any) -> bool:
-        """Check that response has valid choices."""
+        """Check that response has valid choices and is not a provider error shim."""
         if response is None:
             return False
         if not hasattr(response, "choices") or response.choices is None:
             return False
         if not response.choices:
+            return False
+
+        if is_provider_error_shim(response):
             return False
         return True
 

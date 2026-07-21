@@ -886,6 +886,117 @@ class TestChatCompletionsValidate:
         r = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="hi"))])
         assert transport.validate_response(r) is True
 
+    def test_provider_timeout_shim_with_zero_generated_tokens_is_invalid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+
+        assert transport.validate_response(r) is False
+
+    def test_provider_timeout_shim_without_usage_is_invalid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=None,
+        )
+
+        assert transport.validate_response(r) is False
+
+    def test_provider_timeout_text_with_generated_tokens_is_valid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=8),
+        )
+
+        assert transport.validate_response(r) is True
+
+    def test_provider_timeout_text_with_mapping_usage_and_generated_tokens_is_valid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage={"completion_tokens": 8},
+        )
+
+        assert transport.validate_response(r) is True
+
+    @pytest.mark.parametrize("completion_tokens", ["0", -1, True, "eight", float("inf")])
+    def test_provider_timeout_shim_with_invalid_token_proof_is_invalid(
+        self, transport, completion_tokens
+    ):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage={"completion_tokens": completion_tokens},
+        )
+
+        assert transport.validate_response(r) is False
+
+    def test_provider_timeout_text_with_positive_output_tokens_is_valid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage={"output_tokens": 8},
+        )
+
+        assert transport.validate_response(r) is True
+
+    def test_provider_timeout_phrase_inside_model_output_is_valid(self, transport):
+        r = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=(
+                            "The provider displayed: Connect timeout, please try again later. "
+                            "Check the upstream logs."
+                        ),
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+
+        assert transport.validate_response(r) is True
+
 
 class TestChatCompletionsNormalize:
 

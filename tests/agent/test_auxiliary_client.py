@@ -24,6 +24,7 @@ from agent.auxiliary_client import (
     _is_rate_limit_error,
     _is_model_not_found_error,
     _is_model_incompatible_error,
+    _is_invalid_aux_response_error,
     _refresh_nous_recommended_model,
     _normalize_aux_provider,
     _try_payment_fallback,
@@ -35,6 +36,7 @@ from agent.auxiliary_client import (
     _resolve_xai_oauth_for_aux,
     _CodexCompletionsAdapter,
     _pool_runtime_base_url,
+    _validate_llm_response,
 )
 
 
@@ -77,6 +79,156 @@ def _clean_env(monkeypatch):
     yield
     _aux_mod._aux_unhealthy_until.clear()
     _aux_mod._aux_unhealthy_logged_at.clear()
+
+
+class TestAuxiliaryResponseValidation:
+    def test_provider_timeout_shim_is_invalid(self):
+        response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+
+        with pytest.raises(RuntimeError, match="provider error shim") as exc_info:
+            _validate_llm_response(response, task="title")
+
+        assert _is_invalid_aux_response_error(exc_info.value) is True
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            {
+                "content": "Connect timeout, please try again later.",
+                "tool_calls": None,
+            },
+            "Connect timeout, please try again later.",
+        ],
+    )
+    def test_provider_timeout_shim_supported_message_shapes_are_invalid(self, message):
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(message=message)],
+            usage={"completion_tokens": 0},
+        )
+
+        with pytest.raises(RuntimeError, match="provider error shim") as exc_info:
+            _validate_llm_response(response, task="title")
+
+        assert _is_invalid_aux_response_error(exc_info.value) is True
+
+    def test_recovered_output_text_provider_timeout_shim_is_invalid(self):
+        response = SimpleNamespace(
+            output_text="Connect timeout, please try again later.",
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+
+        with pytest.raises(RuntimeError, match="provider error shim") as exc_info:
+            _validate_llm_response(response, task="title")
+
+        assert _is_invalid_aux_response_error(exc_info.value) is True
+
+    def test_recovered_mapping_preserves_positive_generation_metadata(self):
+        response = {
+            "id": "resp_123",
+            "model": "test/model",
+            "object": "response",
+            "finish_reason": "stop",
+            "output_text": "Connect timeout, please try again later.",
+            "usage": {"output_tokens": 8},
+        }
+
+        recovered = _validate_llm_response(response, task="title")
+
+        assert recovered.id == "resp_123"
+        assert recovered.model == "test/model"
+        assert recovered.object == "response"
+        assert recovered.usage == {"output_tokens": 8}
+        assert recovered.choices[0].finish_reason == "stop"
+        assert recovered.choices[0].message.content == response["output_text"]
+
+    def test_invalid_fallback_candidate_is_skipped_sync(self):
+        import agent.auxiliary_client as aux
+
+        response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+        client = SimpleNamespace(
+            base_url="https://fallback.invalid/v1",
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=MagicMock(return_value=response))
+            ),
+        )
+
+        with patch.object(aux, "_mark_provider_unhealthy") as mark_unhealthy:
+            result = aux._call_fallback_candidate_sync(
+                client,
+                "fallback/model",
+                "fallback_chain[0](openrouter)",
+                task="title",
+                messages=[{"role": "user", "content": "title"}],
+                temperature=None,
+                max_tokens=32,
+                tools=None,
+                effective_timeout=30,
+                effective_extra_body={},
+                reasoning_config=None,
+            )
+
+        assert result is None
+        mark_unhealthy.assert_called_once_with("openrouter")
+
+    @pytest.mark.asyncio
+    async def test_invalid_fallback_candidate_is_skipped_async(self):
+        import agent.auxiliary_client as aux
+
+        response = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(completion_tokens=0),
+        )
+        client = SimpleNamespace(
+            base_url="https://fallback.invalid/v1",
+            chat=SimpleNamespace(
+                completions=SimpleNamespace(create=AsyncMock(return_value=response))
+            ),
+        )
+
+        with patch.object(aux, "_mark_provider_unhealthy") as mark_unhealthy:
+            result = await aux._call_fallback_candidate_async(
+                client,
+                "fallback/model",
+                "fallback-provider",
+                task="title",
+                messages=[{"role": "user", "content": "title"}],
+                temperature=None,
+                max_tokens=32,
+                tools=None,
+                effective_timeout=30,
+                effective_extra_body={},
+                reasoning_config=None,
+            )
+
+        assert result is None
+        mark_unhealthy.assert_called_once_with("fallback-provider")
 
 
 @pytest.fixture

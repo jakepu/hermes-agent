@@ -866,7 +866,8 @@ class TestMaxIterationsSummaryReplay:
             chat=types.SimpleNamespace(completions=_Completions())
         )
         transport = types.SimpleNamespace(
-            normalize_response=lambda _r: types.SimpleNamespace(content="SUMMARY")
+            validate_response=lambda _r: True,
+            normalize_response=lambda _r: types.SimpleNamespace(content="SUMMARY"),
         )
 
         messages = [

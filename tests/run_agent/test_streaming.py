@@ -52,6 +52,27 @@ def _make_empty_chunk(model=None, usage=None):
     return SimpleNamespace(choices=[], model=model, usage=usage)
 
 
+class _OnExhaustedIterator:
+    """Run a callback exactly when stream iteration reaches EOF."""
+
+    def __init__(self, chunks, on_exhausted):
+        self._chunks = iter(chunks)
+        self._on_exhausted = on_exhausted
+        self._fired = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._chunks)
+        except StopIteration:
+            if not self._fired:
+                self._fired = True
+                self._on_exhausted()
+            raise
+
+
 # ── Test: Streaming Accumulator ──────────────────────────────────────────
 
 
@@ -94,6 +115,275 @@ class TestStreamingAccumulator:
         assert response.choices[0].finish_reason == "stop"
         assert response.usage is not None
         assert response.usage.completion_tokens == 3
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_completed_provider_timeout_shim_is_not_streamed(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        timeout_shim = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=0),
+        )
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = timeout_shim
+        mock_create.return_value = mock_client
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        response = agent._interruptible_streaming_api_call({})
+
+        assert response is timeout_shim
+        assert deltas == []
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_sse_provider_timeout_shim_is_not_streamed(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        chunks = [
+            _make_stream_chunk(
+                content="Connect timeout, please try again later.",
+                finish_reason="stop",
+            ),
+            _make_empty_chunk(
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=0)
+            ),
+        ]
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = iter(chunks)
+        mock_create.return_value = mock_client
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        response = agent._interruptible_streaming_api_call({})
+
+        assert response.choices[0].message.content == (
+            "Connect timeout, please try again later."
+        )
+        assert deltas == []
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_generated_timeout_text_is_streamed_after_usage_confirms_it(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        content = "Connect timeout, please try again later."
+        chunks = [
+            _make_stream_chunk(content=content, finish_reason="stop"),
+            _make_empty_chunk(
+                usage=SimpleNamespace(prompt_tokens=10, completion_tokens=8)
+            ),
+        ]
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = iter(chunks)
+        mock_create.return_value = mock_client
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        response = agent._interruptible_streaming_api_call({})
+
+        assert response.choices[0].message.content == content
+        assert deltas == [content]
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_split_provider_shim_is_not_streamed(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        mock_client.chat.completions.create.return_value = iter([
+            _make_stream_chunk(content="Connect timeout, "),
+            _make_stream_chunk(content="please try again later.", finish_reason="stop"),
+            _make_empty_chunk(usage=SimpleNamespace(completion_tokens=0)),
+        ])
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key", base_url="https://openrouter.ai/api/v1",
+            model="test/model", quiet_mode=True, skip_context_files=True,
+            skip_memory=True, stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        agent._interruptible_streaming_api_call({})
+
+        assert deltas == []
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_divergent_provider_shim_prefix_is_streamed(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        mock_client.chat.completions.create.return_value = iter([
+            _make_stream_chunk(content="Connect timeout"),
+            _make_stream_chunk(content=" resolved.", finish_reason="stop"),
+        ])
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key", base_url="https://openrouter.ai/api/v1",
+            model="test/model", quiet_mode=True, skip_context_files=True,
+            skip_memory=True, stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        agent._interruptible_streaming_api_call({})
+
+        assert deltas == ["Connect timeout resolved."]
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_buffered_prefix_is_released_before_tool_call(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        mock_client.chat.completions.create.return_value = iter([
+            _make_stream_chunk(content="Connect timeout"),
+            _make_stream_chunk(tool_calls=[
+                _make_tool_call_delta(
+                    index=0, tc_id="call_1", name="terminal", arguments="{}"
+                )
+            ]),
+            _make_stream_chunk(finish_reason="tool_calls"),
+        ])
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key", base_url="https://openrouter.ai/api/v1",
+            model="test/model", quiet_mode=True, skip_context_files=True,
+            skip_memory=True, stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        response = agent._interruptible_streaming_api_call({})
+
+        assert deltas == ["Connect timeout"]
+        assert response.choices[0].message.tool_calls[0].function.name == "terminal"
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_dropped_stream_discards_buffered_shim_prefix(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        mock_client.chat.completions.create.return_value = iter([
+            _make_stream_chunk(content="Connect timeout"),
+        ])
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key", base_url="https://openrouter.ai/api/v1",
+            model="test/model", quiet_mode=True, skip_context_files=True,
+            skip_memory=True, stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+
+        agent._interruptible_streaming_api_call({})
+
+        assert deltas == []
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_interrupted_stream_discards_buffered_shim_prefix(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+        chunks = [_make_stream_chunk(content="Connect timeout", finish_reason="stop")]
+        mock_client.chat.completions.create.return_value = _OnExhaustedIterator(
+            chunks,
+            lambda: setattr(agent, "_interrupt_requested", True),
+        )
+
+        with pytest.raises(InterruptedError):
+            agent._interruptible_streaming_api_call({})
+
+        assert deltas == []
+
+    @patch("run_agent.AIAgent._create_request_openai_client")
+    @patch("run_agent.AIAgent._close_request_openai_client")
+    def test_superseded_stream_discards_buffered_shim_prefix(self, mock_close, mock_create):
+        from run_agent import AIAgent
+
+        mock_client = MagicMock()
+        mock_create.return_value = mock_client
+        deltas = []
+        agent = AIAgent(
+            api_key="test-key",
+            base_url="https://openrouter.ai/api/v1",
+            model="test/model",
+            quiet_mode=True,
+            skip_context_files=True,
+            skip_memory=True,
+            stream_delta_callback=deltas.append,
+        )
+        agent.api_mode = "chat_completions"
+        agent._interrupt_requested = False
+        chunks = [_make_stream_chunk(content="Connect timeout", finish_reason="stop")]
+        mock_client.chat.completions.create.return_value = _OnExhaustedIterator(
+            chunks,
+            agent._claim_stream_writer,
+        )
+
+        agent._interruptible_streaming_api_call({})
+
+        assert deltas == []
 
     @patch("run_agent.AIAgent._create_request_openai_client")
     @patch("run_agent.AIAgent._close_request_openai_client")

@@ -3879,6 +3879,24 @@ class TestHandleMaxIterations:
         assert "error" in result.lower()
         assert "API down" in result
 
+    def test_provider_timeout_shim_summary_is_retried(self, agent):
+        timeout_shim = _mock_response(
+            content="Connect timeout, please try again later."
+        )
+        timeout_shim.usage = SimpleNamespace(
+            prompt_tokens=10,
+            completion_tokens=0,
+        )
+        healthy = _mock_response(content="Recovered summary")
+        agent.client.chat.completions.create.side_effect = [timeout_shim, healthy]
+        agent._cached_system_prompt = "You are helpful."
+        messages = [{"role": "user", "content": "do stuff"}]
+
+        result = agent._handle_max_iterations(messages, 60)
+
+        assert result == "Recovered summary"
+        assert agent.client.chat.completions.create.call_count == 2
+
     def test_summary_skips_reasoning_for_unsupported_openrouter_model(self, agent):
         agent.base_url = "https://openrouter.ai/api/v1"
         agent.model = "minimax/minimax-m2.5"
@@ -6035,6 +6053,44 @@ class TestRetryExhaustion:
         assert "error" in result
         assert "Invalid API response" in result["error"]
         assert result.get("final_response") == result["error"]
+
+    def test_provider_timeout_shim_is_retried_instead_of_returned(self, agent):
+        self._setup_agent(agent)
+        timeout_shim = SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content="Connect timeout, please try again later.",
+                        tool_calls=None,
+                    ),
+                    finish_reason="stop",
+                )
+            ],
+            model="test/model",
+            usage=SimpleNamespace(
+                prompt_tokens=10,
+                completion_tokens=0,
+                total_tokens=10,
+            ),
+            id="resp_timeout",
+        )
+        recovered = _mock_response(content="Recovered response", finish_reason="stop")
+        agent.client.chat.completions.create.side_effect = [timeout_shim, recovered]
+        from agent import conversation_loop as _conv_loop
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch("run_agent.time", self._make_fast_time_mock()),
+            patch.object(_conv_loop, "time", self._make_fast_time_mock()),
+            patch.object(_conv_loop, "jittered_backoff", lambda *a, **k: 0.0),
+        ):
+            result = agent.run_conversation("hello")
+
+        assert result.get("completed") is True
+        assert result.get("failed") is not True
+        assert result.get("final_response") == "Recovered response"
+        assert agent.client.chat.completions.create.call_count == 2
 
     def test_content_filter_refusal_surfaced_not_retried(self, agent):
         """A model refusal must be surfaced immediately, NOT laundered into

@@ -106,6 +106,7 @@ OpenAI = _OpenAIProxy()  # module-level name, resolves lazily on call/isinstance
 
 from agent.credential_pool import load_pool
 from agent.model_metadata import MINIMUM_CONTEXT_LENGTH, get_model_context_length
+from agent.provider_response import is_provider_error_shim
 from hermes_cli.config import get_hermes_home
 from hermes_constants import OPENROUTER_BASE_URL
 from utils import base_url_host_matches, base_url_hostname, env_float, model_forces_max_completion_tokens, normalize_proxy_env_vars
@@ -3822,6 +3823,34 @@ def _fallback_entry_timeout(task: Optional[str], fb_label: str) -> Optional[floa
     return None
 
 
+def _quarantine_invalid_fallback_response(
+    error: Exception,
+    *,
+    fb_label: str,
+    fb_base: str,
+    task: Optional[str],
+    async_mode: bool = False,
+) -> bool:
+    """Quarantine a candidate whose successful envelope contains no valid result."""
+    if not _is_invalid_aux_response_error(error):
+        return False
+    configured_label = re.fullmatch(r"fallback_chain\[\d+\]\(([^)]+)\)", fb_label)
+    if configured_label:
+        fb_provider = _normalize_aux_provider(configured_label.group(1))
+    else:
+        fb_provider = _auth_refresh_provider_for_route(fb_label, fb_base)
+    _mark_provider_unhealthy(fb_provider or fb_label)
+    logger.warning(
+        "Auxiliary %s%s: fallback candidate %s returned an invalid response "
+        "(%s) — skipping to next fallback",
+        task or "call",
+        " (async)" if async_mode else "",
+        fb_label,
+        error,
+    )
+    return True
+
+
 def _call_fallback_candidate_sync(
     fb_client: Any,
     fb_model: Optional[str],
@@ -3875,6 +3904,10 @@ def _call_fallback_candidate_sync(
         return _validate_llm_response(
             fb_client.chat.completions.create(**fb_kwargs), task)
     except Exception as fb_err:
+        if _quarantine_invalid_fallback_response(
+            fb_err, fb_label=fb_label, fb_base=fb_base, task=task
+        ):
+            return None
         if not _is_auth_error(fb_err):
             raise
         fb_provider = _auth_refresh_provider_for_route(fb_label, fb_base)
@@ -3892,6 +3925,13 @@ def _call_fallback_candidate_sync(
                     return _validate_llm_response(
                         retry_client.chat.completions.create(**retry_kwargs), task)
                 except Exception as retry_err:
+                    if _quarantine_invalid_fallback_response(
+                        retry_err,
+                        fb_label=fb_label,
+                        fb_base=fb_base,
+                        task=task,
+                    ):
+                        return None
                     if not _is_auth_error(retry_err):
                         raise
         # Refresh unavailable or the refreshed credential still 401s —
@@ -3941,6 +3981,14 @@ async def _call_fallback_candidate_async(
         return _validate_llm_response(
             await fb_client.chat.completions.create(**fb_kwargs), task)
     except Exception as fb_err:
+        if _quarantine_invalid_fallback_response(
+            fb_err,
+            fb_label=fb_label,
+            fb_base=fb_base,
+            task=task,
+            async_mode=True,
+        ):
+            return None
         if not _is_auth_error(fb_err):
             raise
         fb_provider = _auth_refresh_provider_for_route(fb_label, fb_base)
@@ -3959,6 +4007,14 @@ async def _call_fallback_candidate_async(
                     return _validate_llm_response(
                         await retry_client.chat.completions.create(**retry_kwargs), task)
                 except Exception as retry_err:
+                    if _quarantine_invalid_fallback_response(
+                        retry_err,
+                        fb_label=fb_label,
+                        fb_base=fb_base,
+                        task=task,
+                        async_mode=True,
+                    ):
+                        return None
                     if not _is_auth_error(retry_err):
                         raise
         _mark_provider_unhealthy(fb_provider or fb_label)
@@ -6835,16 +6891,22 @@ def _validate_llm_response(
             raise AttributeError("missing choices[0].message")
     except (AttributeError, TypeError, IndexError) as exc:
         recovered = _recover_aux_response_message(response)
-        if recovered is not None:
-            return recovered
-        response_type = type(response).__name__
-        response_preview = str(response)[:120]
+        if recovered is None:
+            response_type = type(response).__name__
+            response_preview = str(response)[:120]
+            raise RuntimeError(
+                f"Auxiliary {task or 'call'}: LLM returned invalid response "
+                f"(type={response_type}): {response_preview!r}. "
+                f"Expected object with .choices[0].message — check provider "
+                f"adapter or custom endpoint compatibility."
+            ) from exc
+        response = recovered
+    if is_provider_error_shim(response):
         raise RuntimeError(
             f"Auxiliary {task or 'call'}: LLM returned invalid response "
-            f"(type={response_type}): {response_preview!r}. "
-            f"Expected object with .choices[0].message — check provider "
-            f"adapter or custom endpoint compatibility."
-        ) from exc
+            "(provider error shim). Expected object with usable "
+            ".choices[0].message content."
+        )
     return response
 
 
@@ -6861,18 +6923,18 @@ def _recover_aux_response_message(response: Any) -> Optional[Any]:
 
     choice = SimpleNamespace(
         message=SimpleNamespace(content=text),
-        finish_reason=getattr(response, "finish_reason", None) or "stop",
+        finish_reason=_obj_get(response, "finish_reason") or "stop",
     )
     try:
         response.choices = [choice]
         return response
     except Exception:
         return SimpleNamespace(
-            id=getattr(response, "id", ""),
-            model=getattr(response, "model", ""),
-            object=getattr(response, "object", "chat.completion"),
+            id=_obj_get(response, "id", ""),
+            model=_obj_get(response, "model", ""),
+            object=_obj_get(response, "object", "chat.completion"),
             choices=[choice],
-            usage=getattr(response, "usage", None),
+            usage=_obj_get(response, "usage"),
         )
 
 
